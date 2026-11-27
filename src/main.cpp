@@ -1,11 +1,13 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <ESPAsyncWebServer.h>
-// #include "servoController/servo.h"
 #include <Adafruit_PWMServoDriver.h>
 #include <Wire.h>
 #include <PubSubClient.h>
 #include <WiFiClientSecure.h> 
+#include "HX711.h"
+#include <Preferences.h>
+#include <algorithm>
 
 // Wi-Fi AP credentials
 const char* ap_ssid = "robot-master";
@@ -22,6 +24,14 @@ const int   mqttPort     = 8883;
 const char* mqttUser     = "scwodfbp:scwodfbp";    
 const char* mqttPassword = "lQtfzmzbMTygTZoIIs8_agSuzY4PO5vr";
 
+const int DOUT_PIN = 13; 
+const int SCK_PIN  = 12;
+const float DEFAULT_SCALE_FACTOR = -384.7f;  // used until you calibrate with 'c<grams>'
+const float BOOT_LOAD_THRESHOLD_G = 20.0f;   // more than this at boot = something is on the load cell
+const float WEIGHT_DEADBAND_G = 2.0f;        // readings within +-2 g show as 0
+float weight = 0;
+unsigned long lastWeightPub = 0;
+
 bool deviceStatus = false;
 
 IPAddress local_ip(192, 168, 4, 1);
@@ -32,6 +42,8 @@ WiFiServer server(port);
 WiFiClientSecure wifiClient; 
 PubSubClient mqttClient(wifiClient);
 WiFiClient client;   // connection from the secondary board
+HX711 scale;
+Preferences prefs;
 
 std::vector<std::string> split(const std::string& str, char delimiter) {
     std::vector<std::string> tokens;
@@ -47,8 +59,6 @@ std::vector<std::string> split(const std::string& str, char delimiter) {
     tokens.push_back(str.substr(start));
     return tokens;
 }
-
-// Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver();
 
 void sendDataToAnotherboard(WiFiClient& client, const String& data) {
     client.println(data);
@@ -296,6 +306,81 @@ void startCamRelay() {
     Serial.println(":81/stream");
 }
 
+// ---- Load cell (HX711) ----
+// Median of the last 5 raw samples (kills single bad reads), then light smoothing.
+const int MEDIAN_N = 5;
+long rawBuf[MEDIAN_N];
+int rawCount = 0;
+int rawIdx = 0;
+float weightFiltered = 0;
+bool weightStarted = false;
+
+long medianRaw() {
+    long tmp[MEDIAN_N];
+    for (int i = 0; i < rawCount; i++) tmp[i] = rawBuf[i];
+    std::sort(tmp, tmp + rawCount);
+    return tmp[rawCount / 2];
+}
+
+void resetWeightFilter() {
+    rawCount = 0;
+    rawIdx = 0;
+    weightStarted = false;
+    weightFiltered = 0;
+    weight = 0;
+}
+
+void updateWeight() {
+    if (!scale.is_ready()) return;   // non-blocking: HX711 has ~10 new samples/s
+
+    rawBuf[rawIdx] = scale.read();
+    rawIdx = (rawIdx + 1) % MEDIAN_N;
+    if (rawCount < MEDIAN_N) rawCount++;
+
+    float w = (medianRaw() - scale.get_offset()) / scale.get_scale();
+    if (!weightStarted) {
+        weightFiltered = w;          // start from the real value, not 0
+        weightStarted = true;
+    } else {
+        weightFiltered = weightFiltered * 0.7f + w * 0.3f;
+    }
+    weight = fabsf(weightFiltered) < WEIGHT_DEADBAND_G ? 0.0f : weightFiltered;
+}
+
+// Serial Monitor commands:
+//   t        -> re-zero (sensor EMPTY)
+//   c500     -> calibrate with a known 500 g weight on the sensor (saved to flash)
+void handleScaleSerial() {
+    if (!Serial.available()) return;
+    String cmd = Serial.readStringUntil('\n');
+    cmd.trim();
+    if (cmd.length() == 0) return;
+
+    char c = tolower(cmd[0]);
+    if (c == 't') {
+        scale.tare(20);
+        prefs.putLong("empty", scale.get_offset());   // remembered for the boot check
+        resetWeightFilter();
+        Serial.println("[SCALE] Re-zeroed (saved as empty)");
+    } else if (c == 'c') {
+        float known = cmd.substring(1).toFloat();
+        if (known <= 0) {
+            Serial.println("[SCALE] Usage: c<grams>, e.g. c500 (put the weight on first)");
+            return;
+        }
+        long raw = scale.read_average(20);
+        float factor = (raw - scale.get_offset()) / known;
+        if (fabsf(factor) < 0.001f) {
+            Serial.println("[SCALE] Calibration failed: no change from zero. Is the weight on?");
+            return;
+        }
+        scale.set_scale(factor);
+        prefs.putFloat("factor", factor);
+        resetWeightFilter();
+        Serial.printf("[SCALE] Calibrated. New factor: %.4f (saved)\n", factor);
+    }
+}
+
 void setup() {
     Serial.begin(115200);
     
@@ -305,14 +390,43 @@ void setup() {
     wifiConnectSetup(); 
     server.begin();   // start TCP server for the secondary board (once)
     startCamRelay();  // relay the cam board stream on port 81
-
     
     wifiClient.setInsecure();   // TLS without checking the certificate
     mqttClient.setServer(mqtt_server, mqttPort);
     mqttClient.setCallback(callback);
     mqttClient.setSocketTimeout(15);
 
-    // servoPWMSetup(pwm);
+    scale.begin(DOUT_PIN, SCK_PIN);
+
+    prefs.begin("scale", false);
+    float factor = prefs.getFloat("factor", DEFAULT_SCALE_FACTOR);  // saved by the 'c' command
+    scale.set_scale(factor);
+    Serial.printf("[SCALE] Calibration factor: %.4f\n", factor);
+
+    // Boot zero: check if something was left on the load cell while the board was off.
+    // Compare the current reading with the last known EMPTY zero saved in flash.
+    delay(500);          // let the HX711 settle after power-up
+    long bootRaw = scale.read_average(20);
+    if (prefs.isKey("empty")) {
+        long savedEmpty = prefs.getLong("empty");
+        float loadOnBoot = (bootRaw - savedEmpty) / factor;
+        if (fabsf(loadOnBoot) > BOOT_LOAD_THRESHOLD_G) {
+            // something is on it -> keep the saved empty zero so its weight still counts
+            scale.set_offset(savedEmpty);
+            Serial.printf("[SCALE] WARNING: about %.1f g already on the load cell at boot. Using saved empty zero.\n", loadOnBoot);
+        } else {
+            // empty -> fresh zero (removes small drift) and remember it
+            scale.set_offset(bootRaw);
+            prefs.putLong("empty", bootRaw);
+            Serial.println("[SCALE] Load cell empty at boot. Zeroed.");
+        }
+    } else {
+        // first run ever: nothing to compare with, assume empty
+        scale.set_offset(bootRaw);
+        prefs.putLong("empty", bootRaw);
+        Serial.println("[SCALE] First run: zeroed (make sure it was EMPTY, else type 't' when empty).");
+    }
+    Serial.println("[SCALE] Serial cmds: 't' = re-zero (empty), 'c<grams>' = calibrate, e.g. c500");
 }
 
 
@@ -322,9 +436,13 @@ void loop() {
     if (!mqttClient.connected()) reconnect();
     mqttClient.loop();
 
-    // setServoAngle(pwm, 0, 0);    // 0 degrees
-    // delay();
+    updateWeight();
+    handleScaleSerial();
 
+    if (millis() - lastWeightPub > 1000) {
+        lastWeightPub = millis();
+        Serial.printf("[SCALE] Weight: %.2f g\n", weight);
+    }
     // check this status befor controll everything
     if (deviceStatus) {
             
