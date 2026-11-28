@@ -8,6 +8,7 @@
 #include "HX711.h"
 #include <Preferences.h>
 #include <algorithm>
+#include <Adafruit_INA219.h>
 
 // Wi-Fi AP credentials
 const char* ap_ssid = "robot-master";
@@ -24,6 +25,7 @@ const int   mqttPort     = 8883;
 const char* mqttUser     = "scwodfbp:scwodfbp";    
 const char* mqttPassword = "lQtfzmzbMTygTZoIIs8_agSuzY4PO5vr";
 
+// load cell settings
 const int DOUT_PIN = 13; 
 const int SCK_PIN  = 12;
 const float DEFAULT_SCALE_FACTOR = -384.7f;  // used until you calibrate with 'c<grams>'
@@ -31,6 +33,13 @@ const float BOOT_LOAD_THRESHOLD_G = 20.0f;   // more than this at boot = somethi
 const float WEIGHT_DEADBAND_G = 2.0f;        // readings within +-2 g show as 0
 float weight = 0;
 unsigned long lastWeightPub = 0;
+
+// Battery: 12V Li-ion = 3 cells in series (3S), 12.6V full
+const int   BATTERY_CELLS = 3;
+const char* BATTERY_TOPIC = "fertbot/robot1/sensor/battery/1";
+bool batteryOk = false;
+float batteryVoltage = 0;
+unsigned long lastBatteryPub = 0;
 
 bool deviceStatus = false;
 
@@ -44,6 +53,7 @@ PubSubClient mqttClient(wifiClient);
 WiFiClient client;   // connection from the secondary board
 HX711 scale;
 Preferences prefs;
+Adafruit_INA219 ina219; 
 
 std::vector<std::string> split(const std::string& str, char delimiter) {
     std::vector<std::string> tokens;
@@ -170,6 +180,28 @@ void callback(char* topic, byte* payload, unsigned int length) {
         Serial.println("Movement command received: " + String(payloadStr.c_str()));
     }
 
+    // Truck door: "true" = open, "false" = close -> secondary board servo (PCA9685 ch2)
+    if (topicStr == "fertbot/robot1/cmd/truck-door/1") {
+
+        std::string payloadStr((char*)payload, length);
+
+        if (client && client.connected()) {
+            // e.g. "fertbot/robot1/cmd/truck-door/1,true"
+            sendDataToAnotherboard(client, String(topic) + "," + String(payloadStr.c_str()));
+
+            // report the new state to the dashboard (retained)
+            String value = String(payloadStr.c_str());
+            value.trim();
+            value.toLowerCase();
+            bool open = (value == "true" || value == "on" || value == "1" || value == "open");
+            mqttClient.publish("fertbot/robot1/sensor/truck-door/1", open ? "true" : "false", true);
+        } else {
+            Serial.println("Secondary board not connected, command not sent");
+        }
+
+        Serial.println("Truck command received: " + String(payloadStr.c_str()));
+    }
+
     // Power on/off: "true"/"false" (also "on"/"off", "1"/"0")
     if (topicStr == "fertbot/robot1/cmd/power/1") {
         String value = String(std::string((char*)payload, length).c_str());
@@ -197,6 +229,8 @@ void reconnect() {
         mqttClient.subscribe("fertbot/robot1/cmd/camera-movement/2");
         mqttClient.subscribe("fertbot/robot1/cmd/camera-movement/3");
         mqttClient.subscribe("fertbot/robot1/cmd/camera-movement/4");
+
+        mqttClient.subscribe("fertbot/robot1/cmd/truck-door/1");
     } else {
         Serial.print("failed, rc=");
         Serial.print(mqttClient.state());   // see codes below
@@ -209,36 +243,81 @@ void reconnect() {
 // ---- Camera relay ----
 // The cam board sits on the robot-master AP (192.168.4.2), which the website can't reach.
 // This relays it on the master's home-WiFi IP: http://<master-ip>:81/stream (also /capture, /status).
-// One viewer at a time; runs in its own task so MQTT keeps working.
+// The cam can only stream to one viewer, so a new /stream request replaces the old viewer.
+// Runs in its own task so MQTT keeps working.
+//
+// A connection only counts as a viewer once it has sent a full HTTP request. Browsers open
+// spare "preconnect" sockets and ask for /favicon.ico; those used to kill the live stream,
+// so the page froze until you refreshed.
 const IPAddress camIP(192, 168, 4, 2);
 const uint16_t camPort = 80;
 WiFiServer camRelayServer(81);
 
-// Opens the camera for a new viewer. Returns false if the camera can't be reached.
-bool openCamForViewer(WiFiClient& viewer, WiFiClient& cam) {
-    // first line looks like "GET /stream HTTP/1.1" -> take the path
-    viewer.setTimeout(2);
-    String requestLine = viewer.readStringUntil('\n');
-    String path = "/stream";
-    int firstSpace = requestLine.indexOf(' ');
-    int secondSpace = requestLine.indexOf(' ', firstSpace + 1);
-    if (firstSpace > 0 && secondSpace > firstSpace) {
-        path = requestLine.substring(firstSpace + 1, secondSpace);
-    }
-    // skip the rest of the request headers
-    while (viewer.connected()) {
-        String line = viewer.readStringUntil('\n');
-        if (line.length() <= 1) break;
-    }
+const int CAM_MAX_PENDING = 4;
+const unsigned long CAM_REQUEST_TIMEOUT_MS = 3000;  // socket sent no request this long -> drop it
+const unsigned long CAM_NO_DATA_MS = 5000;          // camera silent this long -> close
+const unsigned long CAM_WRITE_TIMEOUT_MS = 3000;    // viewer can't take data this long -> close
 
+struct PendingViewer {
+    WiFiClient client;
+    String head;
+    unsigned long since = 0;
+    bool used = false;
+};
+
+void camSendSimple(WiFiClient& c, const char* status, const char* body) {
+    c.printf("HTTP/1.1 %s\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\n"
+             "Cache-Control: no-store\r\nConnection: close\r\nContent-Length: %u\r\n\r\n%s",
+             status, (unsigned)strlen(body), body);
+    c.flush();
+    c.stop();
+}
+
+// Reads whatever request bytes have arrived. True once the header is complete.
+bool camReadHead(PendingViewer& p) {
+    while (p.client.available() && p.head.length() < 1024) {
+        p.head += (char)p.client.read();
+        if (p.head.endsWith("\r\n\r\n") || p.head.endsWith("\n\n")) return true;
+    }
+    return p.head.length() >= 1024;  // oversized header: use what we have
+}
+
+// "GET /stream?_=123 HTTP/1.1" -> "/stream?_=123" ("" if not a GET)
+String camRequestPath(const String& head) {
+    if (!head.startsWith("GET ")) return "";
+    int end = head.indexOf(' ', 4);
+    return end > 4 ? head.substring(4, end) : "";
+}
+
+// ESP32 WiFiClient::write can send only part of the buffer when the viewer is slow.
+// Dropping the rest corrupts the MJPEG stream, so keep going until it's all sent.
+bool camWriteAll(WiFiClient& c, const uint8_t* data, size_t len) {
+    size_t sent = 0;
+    unsigned long lastProgress = millis();
+    while (sent < len) {
+        if (!c.connected()) return false;
+        size_t w = c.write(data + sent, len - sent);
+        if (w > 0) {
+            sent += w;
+            lastProgress = millis();
+        } else if (millis() - lastProgress > CAM_WRITE_TIMEOUT_MS) {
+            return false;
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(2));
+        }
+    }
+    return true;
+}
+
+// Opens the camera for a viewer that asked for `path`. Returns false if the camera can't be reached.
+bool openCamForViewer(WiFiClient& viewer, WiFiClient& cam, const String& path) {
     if (!cam.connect(camIP, camPort, 3000)) {
-        viewer.print("HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\nCamera not connected");
-        viewer.flush();
-        viewer.stop();
+        camSendSimple(viewer, "503 Service Unavailable", "Camera not connected");
         Serial.println("[CAM RELAY] Camera not reachable (is the cam on robot-master WiFi?)");
         return false;
     }
 
+    cam.setNoDelay(true);
     viewer.setNoDelay(true);
     cam.print("GET " + path + " HTTP/1.1\r\nHost: 192.168.4.2\r\nConnection: close\r\n\r\n");
     Serial.println("[CAM RELAY] Viewer connected: " + path);
@@ -246,7 +325,8 @@ bool openCamForViewer(WiFiClient& viewer, WiFiClient& cam) {
 }
 
 void camRelayTask(void*) {
-    static uint8_t buf[8192];
+    static uint8_t buf[4096];
+    static PendingViewer pending[CAM_MAX_PENDING];
     camRelayServer.begin();
 
     WiFiClient viewer;
@@ -255,45 +335,84 @@ void camRelayTask(void*) {
     unsigned long lastDataMs = 0;
 
     for (;;) {
-        // A new viewer always replaces the old one (the camera can only stream to one),
-        // so a closed browser tab can never block the relay.
+        // 1) Park new connections until they send a request. Don't touch the live stream yet.
         WiFiClient next = camRelayServer.accept();
         if (next) {
-            if (streaming) {
-                cam.stop();
-                viewer.stop();
-                Serial.println("[CAM RELAY] Old viewer replaced");
+            int slot = 0;
+            for (int i = 0; i < CAM_MAX_PENDING; i++) {
+                if (!pending[i].used) { slot = i; break; }
+                if (pending[i].since < pending[slot].since) slot = i;  // all full: reuse oldest
             }
-            viewer = next;
-            cam = WiFiClient();
-            streaming = openCamForViewer(viewer, cam);
-            lastDataMs = millis();
+            if (pending[slot].used) pending[slot].client.stop();
+            pending[slot].client = next;
+            pending[slot].head = "";
+            pending[slot].since = millis();
+            pending[slot].used = true;
+        }
+
+        // 2) Handle parked connections that have sent their request.
+        for (int i = 0; i < CAM_MAX_PENDING; i++) {
+            PendingViewer& p = pending[i];
+            if (!p.used) continue;
+
+            if (!camReadHead(p)) {
+                if (!p.client.connected() || millis() - p.since > CAM_REQUEST_TIMEOUT_MS) {
+                    p.client.stop();  // spare/idle socket: drop it, live stream untouched
+                    p.used = false;
+                }
+                continue;
+            }
+
+            p.used = false;
+            String path = camRequestPath(p.head);
+            p.head = "";
+            int q = path.indexOf('?');
+            String base = q < 0 ? path : path.substring(0, q);
+
+            if (path.isEmpty()) {
+                camSendSimple(p.client, "405 Method Not Allowed", "GET only");
+            } else if (base == "/favicon.ico") {
+                camSendSimple(p.client, "404 Not Found", "");
+            } else if (streaming && base != "/stream") {
+                // The cam board can't answer anything else while it is streaming.
+                camSendSimple(p.client, "503 Service Unavailable", "Camera is busy streaming");
+            } else {
+                if (streaming) {
+                    cam.stop();
+                    viewer.stop();
+                    Serial.println("[CAM RELAY] Old viewer replaced");
+                }
+                viewer = p.client;
+                cam = WiFiClient();
+                streaming = openCamForViewer(viewer, cam, path);
+                lastDataMs = millis();
+            }
+            p.client = WiFiClient();
         }
 
         if (!streaming) {
-            vTaskDelay(pdMS_TO_TICKS(20));
+            vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
 
-        // pipe camera -> viewer
+        // 3) Pipe camera -> viewer, every byte (a dropped chunk corrupts the picture).
         int n = cam.read(buf, sizeof(buf));
         if (n > 0) {
-            if (viewer.write(buf, n) == 0) {
-                streaming = false;   // viewer is gone
-            }
+            if (!camWriteAll(viewer, buf, n)) streaming = false;  // viewer gone or stuck
             lastDataMs = millis();
         } else {
             vTaskDelay(pdMS_TO_TICKS(1));
         }
 
         bool camDone = !cam.connected() && cam.available() == 0;
-        bool noData = millis() - lastDataMs > 5000;
+        bool noData = millis() - lastDataMs > CAM_NO_DATA_MS;
         if (!streaming || !viewer.connected() || camDone || noData) {
             cam.stop();
             viewer.stop();
             streaming = false;
             Serial.println(noData ? "[CAM RELAY] Camera sent nothing for 5s, closed"
-                                  : "[CAM RELAY] Viewer disconnected");
+                         : camDone ? "[CAM RELAY] Camera closed the stream"
+                                   : "[CAM RELAY] Viewer disconnected");
         }
     }
 }
@@ -381,6 +500,37 @@ void handleScaleSerial() {
     }
 }
 
+// ---- Battery (INA219) ----
+// Li-ion cell voltage -> % (approx, at light load)
+int cellVoltageToPercent(float v) {
+    static const float volts[] = {3.20f, 3.50f, 3.61f, 3.69f, 3.73f, 3.77f, 3.80f, 3.84f, 3.87f, 3.95f, 4.02f, 4.11f, 4.20f};
+    static const int   pct[]   = {0,     3,     5,     10,    20,    30,    40,    50,    60,    70,    80,    90,    100};
+    const int n = sizeof(volts) / sizeof(volts[0]);
+    if (v <= volts[0]) return 0;
+    if (v >= volts[n - 1]) return 100;
+    for (int i = 1; i < n; i++) {
+        if (v < volts[i]) {
+            float t = (v - volts[i - 1]) / (volts[i] - volts[i - 1]);
+            return (int)roundf(pct[i - 1] + t * (pct[i] - pct[i - 1]));
+        }
+    }
+    return 100;
+}
+
+void updateBattery() {
+    if (!batteryOk) return;
+    // battery voltage = bus voltage (VIN- to GND) + drop across the shunt
+    float v = ina219.getBusVoltage_V() + ina219.getShuntVoltage_mV() / 1000.0f;
+    batteryVoltage = batteryVoltage <= 0 ? v : batteryVoltage * 0.9f + v * 0.1f;  // smooth motor dips
+
+    if (millis() - lastBatteryPub > 5000) {
+        lastBatteryPub = millis();
+        int percent = cellVoltageToPercent(batteryVoltage / BATTERY_CELLS);
+        Serial.printf("[BATTERY] %.2f V, %.1f mA, %d%%\n", batteryVoltage, ina219.getCurrent_mA(), percent);
+        mqttClient.publish(BATTERY_TOPIC, String(percent).c_str(), true);
+    }
+}
+
 void setup() {
     Serial.begin(115200);
     
@@ -395,6 +545,12 @@ void setup() {
     mqttClient.setServer(mqtt_server, mqttPort);
     mqttClient.setCallback(callback);
     mqttClient.setSocketTimeout(15);
+
+    // INA219 battery monitor (I2C: SDA=21, SCL=22). If it's missing, keep running without battery data.
+    batteryOk = ina219.begin();
+    if (!batteryOk) {
+        Serial.println("หา INA219 ไม่เจอ (battery will not be published)");
+    }
 
     scale.begin(DOUT_PIN, SCK_PIN);
 
@@ -438,13 +594,15 @@ void loop() {
 
     updateWeight();
     handleScaleSerial();
+    updateBattery();
 
     if (millis() - lastWeightPub > 1000) {
         lastWeightPub = millis();
         Serial.printf("[SCALE] Weight: %.2f g\n", weight);
+        mqttClient.publish("fertbot/robot1/sensor/total-fluffy/1", String(weight, 1).c_str(), true);
     }
     // check this status befor controll everything
     if (deviceStatus) {
             
     }
-}
+}  
